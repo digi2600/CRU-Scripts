@@ -560,6 +560,12 @@ class Bot(commands.Bot):
                     f"🤖 @{display} → Join the CRU Discord: https://discord.gg/SHeMBTQnbz"
                 )
             return
+        if cmd == "!website":
+            if self.can_reply(user, "discord", bypass=mod):
+                await message.channel.send(
+                    f"🤖 @{display} → Join the CRU gaming website: CRUgaming.com"
+                )
+            return
         if cmd == "!enter":
             await self.handle_enter(message, user, display)
             return
