@@ -561,7 +561,7 @@ class Bot(commands.Bot):
                 )
             return
         if cmd == "!website":
-            if self.can_reply(user, "discord", bypass=mod):
+            if self.can_reply(user, "website", bypass=mod):
                 await message.channel.send(
                     f"🤖 @{display} → Join the CRU gaming website: CRUgaming.com"
                 )
