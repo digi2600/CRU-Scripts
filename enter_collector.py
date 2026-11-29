@@ -1,5 +1,6 @@
 import configparser
 import csv
+import json
 import re
 import sys
 import time
@@ -67,6 +68,8 @@ start_open = true
 user_cooldown = 30
 # Flood protection: seconds between any two bot answers of the same kind
 global_cooldown = 5
+# Seconds a person must wait between !send requests (the Discord DM feature)
+send_cooldown = 60
 
 # ---- Suspicious-account flags (these only FLAG entries in the log; nobody is ever blocked by them) ----
 # Flag accounts younger than this many days (0 = don't flag on age)
@@ -77,6 +80,22 @@ min_follow_hours = 24
 min_chat_messages = 1
 # Also flag accounts that still have the default profile picture or an empty bio
 flag_profile_signals = true
+
+[discord]
+# Used by !send to DM the entry list / log to a mod. Leave the placeholder to turn !send off.
+# Bot token from https://discord.com/developers/applications (your app -> Bot -> Reset Token).
+# KEEP PRIVATE, like the Twitch token.
+bot_token = xxxxxxxxxxxxxxxxxxxxxxx
+
+[send_permissions]
+# Who may use !send, and which Discord account the files go to.
+# Format:  twitch_name = discord_user_id
+# The Discord user ID is a long number: in Discord turn on Developer Mode (User Settings > Advanced),
+# then right-click the person and choose Copy User ID. It is NOT their Discord username.
+# The destination is decided ONLY by this list, never by what someone types in chat.
+# Everyone listed must be in the same Discord server as the bot and allow DMs from server members.
+# Example (remove the # to use it):
+# some_twitch_name = 123456789012345678
 """
 
 
@@ -146,6 +165,23 @@ MIN_ACCOUNT_AGE_DAYS = _get(SECTION, "min_account_age_days", 30, int)
 MIN_FOLLOW_HOURS = _get(SECTION, "min_follow_hours", 24, int)
 MIN_CHAT_MESSAGES = _get(SECTION, "min_chat_messages", 1, int)
 FLAG_PROFILE_SIGNALS = _get(SECTION, "flag_profile_signals", True, bool)
+SEND_COOLDOWN = _get(SECTION, "send_cooldown", 60, int)
+
+# Discord !send: who may use it and where the files go (twitch name -> Discord user ID)
+DISCORD_TOKEN = _get("discord", "bot_token", "")
+DISCORD_ENABLED = bool(DISCORD_TOKEN) and "xxxx" not in DISCORD_TOKEN.lower()
+SEND_TARGETS = {}
+SEND_WARNINGS = []
+if cfg.has_section("send_permissions"):
+    for _twitch_name, _discord_id in cfg.items("send_permissions"):
+        _twitch_name, _discord_id = _twitch_name.strip().lower(), _discord_id.strip()
+        if re.fullmatch(r"\d{15,21}", _discord_id):
+            SEND_TARGETS[_twitch_name] = _discord_id
+        else:
+            SEND_WARNINGS.append(
+                f"{_twitch_name}: '{_discord_id}' is not a Discord user ID (it should be a long number), so "
+                f"{_twitch_name} can't use !send until it's fixed"
+            )
 
 # Catch placeholders and obviously bad values before connecting
 for _label, _value in (("token", TOKEN), ("client_id", CLIENT_ID)):
@@ -157,7 +193,7 @@ if MAX_COUNT < 1:
     _problems.append("[enter_collector] max_count must be at least 1")
 if ENTRIES_PER_USER < 1 or SUBSCRIBER_ENTRIES < 1:
     _problems.append("[enter_collector] entries_per_user and subscriber_entries must be at least 1")
-if USER_COOLDOWN < 0 or GLOBAL_COOLDOWN < 0:
+if USER_COOLDOWN < 0 or GLOBAL_COOLDOWN < 0 or SEND_COOLDOWN < 0:
     _problems.append("[enter_collector] cooldowns can't be negative")
 if MIN_ACCOUNT_AGE_DAYS < 0 or MIN_FOLLOW_HOURS < 0 or MIN_CHAT_MESSAGES < 0:
     _problems.append("[enter_collector] the flag thresholds can't be negative (use 0 to turn one off)")
@@ -173,7 +209,9 @@ if not TOKEN.startswith("oauth:"):
 # The follow date needs a real broadcaster ID (it is optional when check_followers is off)
 CAN_LOOKUP_FOLLOWS = bool(BROADCASTER_ID) and "xxxx" not in BROADCASTER_ID.lower()
 
-MOD_COMMANDS = {"!open", "!close", "!reset", "!remove", "!count", "!check", "!ignore", "!unignore", "!help"}
+MOD_COMMANDS = {"!open", "!close", "!reset", "!remove", "!count", "!check", "!send", "!ignore", "!unignore", "!help"}
+
+DISCORD_API = "https://discord.com/api/v10"
 
 CSV_COLUMNS = [
     "timestamp", "event", "username", "entry_number", "account_created", "account_age_days",
@@ -338,6 +376,7 @@ class Bot(commands.Bot):
         self.chat_counts = Counter()  # normal (non-command) chat messages seen since the bot started
         self.roles_seen = {}          # user -> badges seen on their latest message
         self._unlogged = []           # log rows waiting to be written (e.g. the CSV was open in Excel)
+        self._last_send = {}          # twitch user -> time of their last !send
 
     # ---------- helpers ----------
     def slots_left(self) -> int:
@@ -369,6 +408,7 @@ class Bot(commands.Bot):
             await self.verify_follower_access()
         else:
             print("No broadcaster_id set: the log's follow date will be blank.")
+        await self.verify_discord()
         print("Press Ctrl+C to stop.\n")
 
     async def event_message(self, message):
@@ -576,8 +616,9 @@ class Bot(commands.Bot):
         if cmd == "!help":
             status = "OPEN" if self.is_open else "CLOSED"
             await send(
-                f"🤖 Status: {status} | Commands: !close, !open, !reset, !remove <name>, "
-                f"!count, !check <name>, !ignore <name>, !unignore <name> | {self.slots_left()} slots open"
+                f"🤖 Status: {status} | Commands: !open, !close, !reset, !remove <name>, "
+                f"!count, !check <name>, !send log, !send list, !ignore <name>, !unignore <name> | "
+                f"{self.slots_left()} slots open"
             )
 
         elif cmd == "!close":
@@ -607,6 +648,9 @@ class Bot(commands.Bot):
 
         elif cmd == "!check":
             await self.handle_check(message, args)
+
+        elif cmd == "!send":
+            await self.handle_send(message, args, user)
 
         elif cmd == "!remove":
             if not args:
@@ -736,6 +780,149 @@ class Bot(commands.Bot):
         text = (f"🤖 {info.get('display_name') or name}: {created} | {follow_txt} | "
                 f"{chat_msgs} chat msgs seen | {counts.get(name, 0)} entries | {role_txt} | {flag_txt}")
         await send(text[:490])
+
+    # ---------- !send (Discord DM) ----------
+    async def handle_send(self, message, args: list, user: str):
+        """!send log / !send list: DM the current file to the Discord account set for this person in settings.ini.
+        The destination comes ONLY from [send_permissions], never from anything typed in chat."""
+        send = message.channel.send
+        display = message.author.name
+        what = args[0].lower() if args else ""
+        if what not in ("log", "list", "entries"):
+            await send("🤖 Usage: !send log  or  !send list")
+            return
+        if not DISCORD_ENABLED:
+            await send("🤖 Discord sending isn't set up yet.")
+            return
+        target = SEND_TARGETS.get(user)
+        if not target:
+            await send(f"🤖 @{display} → You're not set up to use !send.")
+            print(f"[SEND] {user} tried !send but isn't in [send_permissions]")
+            return
+
+        wait = SEND_COOLDOWN - (time.monotonic() - self._last_send.get(user, -1e9))
+        if wait > 0:
+            await send(f"🤖 @{display} → Please wait {int(wait) + 1} more seconds before using !send again.")
+            return
+
+        if what == "log":
+            path, label = log_path, "log"
+            self.write_log([])  # write out any rows still waiting (e.g. the CSV was locked)
+        else:
+            path, label = file_path, "list"
+        try:
+            data = path.read_bytes()   # one snapshot, so the file can't change mid-send
+        except OSError:
+            data = b""
+        if not data.strip():
+            await send(f"🤖 @{display} → There's no {label} yet.")
+            return
+
+        now = datetime.now()
+        filename = f"{path.stem}_{now.strftime('%Y%m%d_%H%M%S')}{path.suffix}"
+        text = f"Entry {label} as of {now.strftime('%Y-%m-%d %H:%M')}"
+        if label == "list":
+            text += f" ({len([ln for ln in data.decode('utf-8', 'replace').splitlines() if ln.strip()])} entries)"
+
+        # The cooldown starts only when a send is really attempted (not for "no list yet"), and it is set
+        # before the network call so two quick requests can't both go through.
+        self._last_send[user] = time.monotonic()
+        ok, reason = await self.send_to_discord(target, filename, data, text)
+        if ok:
+            await send(f"🤖 @{display} → Sent the {label} to your Discord DMs.")
+            print(f"[SEND] {user} -> {label} sent to Discord ID {target} ({filename})")
+        elif reason == "dm_blocked":
+            await send(f"🤖 @{display} → I couldn't DM you. Make sure you're in the Discord server with me and "
+                       f"allow DMs from server members.")
+        elif reason == "rate_limited":
+            await send(f"🤖 @{display} → Discord is busy. Try again in a minute.")
+        else:
+            await send(f"🤖 @{display} → I couldn't send that right now. Check the console for details.")
+        if not ok:
+            print(f"[SEND] {user} -> {label} FAILED ({reason}) for Discord ID {target}")
+
+    async def discord_request(self, method: str, path: str, json_body=None, form=None):
+        """Call the Discord REST API. Returns (status, parsed_json_or_None); status is None on a network error."""
+        headers = {
+            "Authorization": f"Bot {DISCORD_TOKEN}",
+            "User-Agent": "DiscordBot (https://github.com/digi2600/CRU-Scripts, 1.0)",
+        }
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+                async with session.request(method, DISCORD_API + path, headers=headers,
+                                           json=json_body, data=form) as resp:
+                    try:
+                        data = await resp.json(content_type=None)
+                    except Exception:
+                        data = None
+                    return resp.status, data
+        except Exception as e:
+            print(f"Discord request to {path} failed: {e}")
+            return None, None
+
+    async def send_to_discord(self, discord_id: str, filename: str, data: bytes, text: str):
+        """Open a DM with the user and attach the file. Returns (ok, reason)."""
+        def classify(status, body):
+            code = body.get("code") if isinstance(body, dict) else None
+            if status == 429:
+                return "rate_limited"
+            if status == 403 or code == 50007:
+                return "dm_blocked"
+            if status == 401:
+                return "bad_token"
+            if status == 404:
+                return "unknown_user"
+            return f"error {status}" + (f" (code {code})" if code else "")
+
+        status, body = await self.discord_request("POST", "/users/@me/channels", json_body={"recipient_id": discord_id})
+        if status != 200 or not isinstance(body, dict) or "id" not in body:
+            return False, classify(status, body) if status else "network error"
+
+        form = aiohttp.FormData()
+        form.add_field("payload_json", json.dumps({"content": text}), content_type="application/json")
+        form.add_field("files[0]", data, filename=filename,
+                       content_type="text/csv" if filename.endswith(".csv") else "text/plain")
+        status, body = await self.discord_request("POST", f"/channels/{body['id']}/messages", form=form)
+        if status in (200, 201):
+            return True, ""
+        return False, classify(status, body) if status else "network error"
+
+    async def verify_discord(self):
+        """Startup self-test: shows who each !send destination resolves to, so a mistyped ID is caught early."""
+        if not DISCORD_ENABLED:
+            print("Discord: not configured, so !send is turned off.")
+            return
+        status, body = await self.discord_request("GET", "/users/@me")
+        if status == 200:
+            print(f"Discord: bot token OK (bot name: {body.get('username')})")
+        elif status == 401:
+            print("Discord: FAILED (401). The bot token was rejected. Reset it on the Bot page and update settings.ini.")
+            return
+        else:
+            print(f"Discord: couldn't verify the bot token right now (status {status}).")
+            return
+
+        status, body = await self.discord_request("GET", "/users/@me/guilds")
+        if status == 200:
+            servers = ", ".join(g.get("name", "?") for g in body) if body else ""
+            print(f"Discord: bot is in: {servers}" if servers else
+                  "Discord: the bot isn't in any server yet. Open its Install Link and add it to your server.")
+
+        if not SEND_TARGETS:
+            print("Discord: no valid entries in [send_permissions], so nobody can use !send yet.")
+        for twitch_name, discord_id in SEND_TARGETS.items():
+            status, body = await self.discord_request("GET", f"/users/{discord_id}")
+            if status == 200:
+                shown = body.get("username") or "?"
+                if body.get("global_name"):
+                    shown += f" (display name: {body['global_name']})"
+                print(f"  !send for {twitch_name} -> Discord user {shown}")
+            elif status == 404:
+                print(f"  !send for {twitch_name}: NO Discord user has the ID {discord_id}. Check that ID!")
+            else:
+                print(f"  !send for {twitch_name}: couldn't look up ID {discord_id} (status {status})")
+        for warning in SEND_WARNINGS:
+            print(f"  WARNING: {warning}")
 
     # ---------- Twitch API ----------
     def _api_headers(self) -> dict:

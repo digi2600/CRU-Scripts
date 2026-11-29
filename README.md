@@ -50,12 +50,15 @@ If `settings.ini` is missing, the script creates a template and exits. If a valu
 | `start_open` | `true` | Open/closed state to use before the state file exists |
 | `user_cooldown` | `30` | Seconds before the bot answers the same user again for the same command |
 | `global_cooldown` | `5` | Seconds between any two bot answers of the same kind |
+| `send_cooldown` | `60` | Seconds a person must wait between `!send` requests |
 | `min_account_age_days` | `30` | Flag accounts younger than this (0 = off) |
 | `min_follow_hours` | `24` | Flag people who followed less than this many hours before entering (0 = off) |
 | `min_chat_messages` | `1` | Flag people with fewer normal chat messages than this (0 = off) |
 | `flag_profile_signals` | `true` | Also flag a default profile picture or an empty bio |
 
 File names are relative to the script's folder (absolute paths also work).
+
+`settings.ini` also has two sections for the Discord feature: `[discord]` (the bot token) and `[send_permissions]` (who may use `!send`, see below).
 
 ### Who can enter
 
@@ -94,6 +97,32 @@ Things to know:
 - If the CSV is open in Excel and can't be written to, the entry still counts and the rows are saved the next time the file is available. Close the file or use a copy.
 - `!reset confirm` also moves the log to a timestamped backup, so each giveaway starts with a fresh log.
 
+### Sending the list or log to Discord (`!send`)
+
+A broadcaster or mod can type `!send list` or `!send log` in chat and the bot sends the current file as an **attachment in a Discord DM**. They click the file to download it. Each request sends a fresh copy with a timestamp in the file name, so older copies stay in the DM history.
+
+Security rules:
+
+- **The destination comes only from `settings.ini`.** The `[send_permissions]` section maps a Twitch name to a Discord user ID. Nothing typed in chat can change where a file goes, so a typo or a rogue mod can't redirect it.
+- **Only listed people can use it.** Mods who aren't listed get "You're not set up to use !send". Non-mods are ignored.
+- **Only two files can be sent** (the entries list and the log), never any other file.
+- **A cooldown** (`send_cooldown`) stops repeated requests from flooding someone's DMs.
+
+Setup:
+
+1. Create an application at [discord.com/developers/applications](https://discord.com/developers/applications). On the **Bot** page click **Reset Token** and copy it into `bot_token` under `[discord]`. Keep it private. No privileged intents are needed.
+2. On the **Installation** page add the `bot` scope under Guild Install, open the Install Link and add the bot to your Discord server (this needs the Manage Server permission).
+3. For each person, turn on Developer Mode in Discord (User Settings, Advanced), right-click them and choose **Copy User ID**. This is a long number, not their Discord username. Add a line under `[send_permissions]`:
+
+```ini
+[send_permissions]
+some_twitch_name = 123456789012345678
+```
+
+Each person must be in the same server as the bot and allow DMs from server members, or Discord will refuse the message (the bot tells them in chat).
+
+When the script starts, it prints which Discord account each ID belongs to (for example `!send for untouchablecru -> Discord user cru4life`) and warns about any ID that doesn't exist or isn't a number, so a typo shows up before you need it.
+
 ### Commands
 
 **Everyone**
@@ -111,6 +140,7 @@ Things to know:
 | `!open` / `!close` | Open or close entries (saved, so it survives a restart) |
 | `!count` | Entries, number of people, slots left, and open/closed status |
 | `!check <name>` | Look up one account: age, follow date, chat messages seen, entries, role, and any flags |
+| `!send log` / `!send list` | DM the current log or entries list to your Discord account (only for people in `[send_permissions]`) |
 | `!remove <name>` | Remove all of that person's entries |
 | `!reset` | Shows a warning. Use `!reset confirm` to clear the list; the old list and log are saved first as `<file>_backup_<timestamp>` copies |
 | `!ignore <name>` / `!unignore <name>` | Block or unblock a user (they stay on the list until you `!remove` them) |
@@ -144,7 +174,7 @@ These runtime files, and the timestamped backups made by `!reset`, should be lis
 
 ## Possible future additions
 
-Not implemented yet: a `!draw` command, a Discord bridge, and a general channel bot, all reading the same `settings.ini`.
+Not implemented yet: a `!draw` command, a fuller Discord bridge, and a general channel bot, all reading the same `settings.ini`.
 
 ## License
 
