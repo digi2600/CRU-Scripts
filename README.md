@@ -39,8 +39,8 @@ If `settings.ini` is missing, the script creates a template and exits. If a valu
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `output_file` | `entries.txt` | The entry list, one line per entry |
-| `ignore_file` | `ignored.txt` | Users the bot ignores (managed with `!ignore` / `!unignore`) |
+| `output_file` | `enter_collector_entries.txt` | The entry list, one line per entry |
+| `ignore_file` | `enter_collector_ignored.txt` | Users the bot ignores (managed with `!ignore` / `!unignore`) |
 | `state_file` | `enter_collector_state.txt` | Remembers whether entries were open or closed |
 | `log_file` | `enter_collector_log.csv` | Review log with details about every entry (see below) |
 | `check_followers` | `true` | Only followers, subscribers, VIPs and mods can enter |
@@ -202,6 +202,7 @@ What it does and doesn't cover:
 | ignored file | Ignored users |
 | state file | Open/closed status and whether announcements are on |
 | log file | The review log (CSV) described above |
+| watchdog.log | log file showing any run time errors.
 
 These runtime files, and the timestamped backups made by `!reset`, should be listed in `.gitignore`. A pattern like `enter_collector_*` covers all of them as long as the file names start that way. If any were committed before being ignored, run `git rm --cached <file>` once to stop tracking them.
 
