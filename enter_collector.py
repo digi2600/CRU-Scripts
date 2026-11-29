@@ -1,3 +1,4 @@
+import asyncio
 import configparser
 import csv
 import json
@@ -47,9 +48,9 @@ broadcaster_id = xxxxxxxx
 
 [enter_collector]
 # List of entries (one line per entry; a subscriber's two entries = their name on two lines)
-output_file = entries.txt
+output_file = enter_collector_entries.txt
 # Users the bot ignores (managed in chat with !ignore / !unignore)
-ignore_file = ignored.txt
+ignore_file = enter_collector_ignored.txt
 # Remembers whether entries were open or closed between runs (written by the bot)
 state_file = enter_collector_state.txt
 # Spreadsheet-style log (CSV) with details about every entry, for you to review. Open it in Excel/Sheets.
@@ -81,6 +82,28 @@ min_chat_messages = 1
 # Also flag accounts that still have the default profile picture or an empty bio
 flag_profile_signals = true
 
+# ---- Live-only entries ----
+# true = people can only !enter while the stream is live (mod commands always work). Needs broadcaster_id.
+enter_only_when_live = true
+# Optional short reminder added to the end of every successful !enter reply (leave empty for none, keep it short)
+enter_blurb =
+# Optional reply for viewers who type !help while entries are open (max 400 characters). If empty, they get the
+# announce_text below, or a short default if that is empty too. Mods typing !help always get the mod command list.
+help_text = Type !enter to join, !slots to see the open spots and !discord to get the link to the offical CRU discord.
+
+# ---- Timed announcement ----
+# Posted in chat every announce_minutes, but only if at least announce_min_messages viewer chat messages came in
+# since the last one (so a quiet chat isn't spammed). It only runs while entries are open and not full.
+# Leave announce_text empty to turn announcements off. {slots} is replaced with the number of open slots.
+# One line, max 500 characters. Viewers also get this text when they type !help, unless help_text is set below.
+announce_text = CRU 4 Life
+announce_minutes = 30
+announce_min_messages = 10
+# true = only announce while the stream is live (needs broadcaster_id)
+announce_only_when_live = true
+# Used only the first time (before the state file exists): are announcements on? Mods use !announce on / off
+announce_start_on = true
+
 [discord]
 # Used by !send to DM the entry list / log to a mod. Leave the placeholder to turn !send off.
 # Bot token from https://discord.com/developers/applications (your app -> Bot -> Reset Token).
@@ -100,13 +123,22 @@ bot_token = xxxxxxxxxxxxxxxxxxxxxxx
 
 
 # ---------------------------------------------------------------- settings
+EXIT_SETTINGS_PROBLEM = 2   # a restart loop (the watchdog .bat) uses this code to know restarting can't help
+
+
+def fail(message: str):
+    """Stop with a settings problem. Exit code 2 tells the watchdog not to keep restarting."""
+    print(message, file=sys.stderr)
+    sys.exit(EXIT_SETTINGS_PROBLEM)
+
+
 def load_settings():
     """Read settings.ini (next to this script, or one folder up). Create a template if there isn't one."""
     path = next((p for p in (SCRIPT_DIR / SETTINGS_NAME, SCRIPT_DIR.parent / SETTINGS_NAME) if p.exists()), None)
     if path is None:
         path = SCRIPT_DIR / SETTINGS_NAME
         path.write_text(SETTINGS_TEMPLATE, encoding="utf-8")
-        sys.exit(
+        fail(
             f"No {SETTINGS_NAME} found, so I created one here:\n  {path}\n"
             f"Open it, fill in your Twitch details, then run this script again."
         )
@@ -166,6 +198,14 @@ MIN_FOLLOW_HOURS = _get(SECTION, "min_follow_hours", 24, int)
 MIN_CHAT_MESSAGES = _get(SECTION, "min_chat_messages", 1, int)
 FLAG_PROFILE_SIGNALS = _get(SECTION, "flag_profile_signals", True, bool)
 SEND_COOLDOWN = _get(SECTION, "send_cooldown", 60, int)
+ENTER_ONLY_WHEN_LIVE = _get(SECTION, "enter_only_when_live", True, bool)
+ENTER_BLURB = _get(SECTION, "enter_blurb", "")
+HELP_TEXT = _get(SECTION, "help_text", "")
+ANNOUNCE_TEXT = _get(SECTION, "announce_text", "")
+ANNOUNCE_MINUTES = _get(SECTION, "announce_minutes", 30, int)
+ANNOUNCE_MIN_MESSAGES = _get(SECTION, "announce_min_messages", 10, int)
+ANNOUNCE_ONLY_WHEN_LIVE = _get(SECTION, "announce_only_when_live", True, bool)
+ANNOUNCE_START_ON = _get(SECTION, "announce_start_on", True, bool)
 
 # Discord !send: who may use it and where the files go (twitch name -> Discord user ID)
 DISCORD_TOKEN = _get("discord", "bot_token", "")
@@ -197,9 +237,21 @@ if USER_COOLDOWN < 0 or GLOBAL_COOLDOWN < 0 or SEND_COOLDOWN < 0:
     _problems.append("[enter_collector] cooldowns can't be negative")
 if MIN_ACCOUNT_AGE_DAYS < 0 or MIN_FOLLOW_HOURS < 0 or MIN_CHAT_MESSAGES < 0:
     _problems.append("[enter_collector] the flag thresholds can't be negative (use 0 to turn one off)")
+_have_broadcaster_id = bool(BROADCASTER_ID) and "xxxx" not in BROADCASTER_ID.lower()
+if (ENTER_ONLY_WHEN_LIVE or (ANNOUNCE_TEXT and ANNOUNCE_ONLY_WHEN_LIVE)) and not _have_broadcaster_id:
+    _problems.append("[twitch] broadcaster_id must be filled in when enter_only_when_live or "
+                     "announce_only_when_live is true (the live check needs it)")
+if ANNOUNCE_MINUTES < 1 or ANNOUNCE_MIN_MESSAGES < 0:
+    _problems.append("[enter_collector] announce_minutes must be at least 1 and announce_min_messages can't be negative")
+if len(ANNOUNCE_TEXT.replace("{slots}", str(MAX_COUNT))) > 500:
+    _problems.append(f"[enter_collector] announce_text is {len(ANNOUNCE_TEXT)} characters; Twitch allows 500 per message")
+if len(ENTER_BLURB) > 300:
+    _problems.append(f"[enter_collector] enter_blurb is {len(ENTER_BLURB)} characters; keep it under 300")
+if len(HELP_TEXT.replace("{slots}", str(MAX_COUNT))) > 400:
+    _problems.append(f"[enter_collector] help_text is {len(HELP_TEXT)} characters; keep it under 400")
 
 if _problems:
-    sys.exit(
+    fail(
         f"Please fix these in {SETTINGS_PATH}:\n  - " + "\n  - ".join(_problems)
     )
 
@@ -209,9 +261,11 @@ if not TOKEN.startswith("oauth:"):
 # The follow date needs a real broadcaster ID (it is optional when check_followers is off)
 CAN_LOOKUP_FOLLOWS = bool(BROADCASTER_ID) and "xxxx" not in BROADCASTER_ID.lower()
 
-MOD_COMMANDS = {"!open", "!close", "!reset", "!remove", "!count", "!check", "!send", "!ignore", "!unignore", "!help"}
+MOD_COMMANDS = {"!open", "!close", "!reset", "!remove", "!count", "!check", "!send", "!announce",
+                "!ignore", "!unignore", "!help"}
 
 DISCORD_API = "https://discord.com/api/v10"
+ANNOUNCE_CHECK_SECONDS = 15   # how often the announcement timer looks at the clock and the chat count
 
 CSV_COLUMNS = [
     "timestamp", "event", "username", "entry_number", "account_created", "account_age_days",
@@ -240,24 +294,32 @@ def save_list(path: Path, names) -> None:
             f.write(name + "\n")
 
 
-def load_state(default: bool):
-    """Return (is_open, where_it_came_from). The state file is a single line: is_open=true / is_open=false."""
+def load_state(default_open: bool, default_announce: bool):
+    """Return (is_open, announce_on, where_it_came_from).
+    The state file has one line per value: is_open=true / announce=false (a missing line uses the settings default)."""
+    is_open, announce_on, found = default_open, default_announce, False
     try:
         if state_path.exists():
             for line in state_path.read_text(encoding="utf-8").splitlines():
                 key, _, value = line.partition("=")
+                on = value.strip().lower() in ("1", "true", "yes", "on", "open")
                 if key.strip().lower() == "is_open":
-                    return value.strip().lower() in ("1", "true", "yes", "on", "open"), state_path.name
+                    is_open, found = on, True
+                elif key.strip().lower() == "announce":
+                    announce_on, found = on, True
     except OSError as e:
         print(f"Couldn't read {state_path.name}: {e}")
-    return default, "settings.ini (start_open)"
+    return is_open, announce_on, (state_path.name if found else "settings.ini (start_open)")
 
 
-def save_state(is_open: bool) -> None:
-    """Write the open/closed state (write to a temp file first so a crash can't leave a half-written file)."""
+def save_state(is_open: bool, announce_on: bool) -> None:
+    """Write the open/closed and announcement state (temp file first so a crash can't leave a half-written file)."""
     try:
         tmp = state_path.with_name(state_path.name + ".tmp")
-        tmp.write_text(f"is_open={'true' if is_open else 'false'}\n", encoding="utf-8")
+        tmp.write_text(
+            f"is_open={'true' if is_open else 'false'}\nannounce={'true' if announce_on else 'false'}\n",
+            encoding="utf-8",
+        )
         tmp.replace(state_path)
     except OSError as e:
         print(f"Couldn't save {state_path.name}: {e}")
@@ -369,7 +431,7 @@ class Bot(commands.Bot):
             prefix="!",
             initial_channels=[CHANNEL]
         )
-        self.is_open, self._state_source = load_state(START_OPEN)
+        self.is_open, self.announce_on, self._state_source = load_state(START_OPEN, ANNOUNCE_START_ON)
         self._last_user_reply = {}    # (user, key) -> time of last reply
         self._last_global_reply = {}  # key -> time of last reply
         self._pending = set()         # users whose follower check is currently running
@@ -377,6 +439,13 @@ class Bot(commands.Bot):
         self.roles_seen = {}          # user -> badges seen on their latest message
         self._unlogged = []           # log rows waiting to be written (e.g. the CSV was open in Excel)
         self._last_send = {}          # twitch user -> time of their last !send
+        self.total_chat = 0           # normal viewer chat messages seen since the bot started (for announcements)
+        self._announce_anchor = time.monotonic()   # when the announcement clock last started
+        self._announce_base = 0       # total_chat at that moment
+        self._announce_task = None
+        self._live_cache = None       # (is_live, time checked)
+        self._live_failed_at = -1e9   # when Twitch last failed to answer the live check
+        self._live_lock = None        # created on first use (needs the running event loop)
 
     # ---------- helpers ----------
     def slots_left(self) -> int:
@@ -409,6 +478,19 @@ class Bot(commands.Bot):
         else:
             print("No broadcaster_id set: the log's follow date will be blank.")
         await self.verify_discord()
+
+        print(f"Live-only entries: {'ON' if ENTER_ONLY_WHEN_LIVE else 'OFF'}")
+        if ENTER_ONLY_WHEN_LIVE or (ANNOUNCE_TEXT and ANNOUNCE_ONLY_WHEN_LIVE):
+            live = await self.is_live()
+            print("Live check: the channel is currently " +
+                  ("LIVE" if live else "offline" if live is False else "unknown (couldn't check)"))
+        if ANNOUNCE_TEXT:
+            print(f"Announcements: {'ON' if self.announce_on else 'OFF'} (every {ANNOUNCE_MINUTES} min, after at "
+                  f"least {ANNOUNCE_MIN_MESSAGES} chat messages{', only while live' if ANNOUNCE_ONLY_WHEN_LIVE else ''})")
+            if self._announce_task is None:   # event_ready can fire again after a reconnect
+                self._announce_task = asyncio.ensure_future(self.announce_loop())
+        else:
+            print("Announcements: off (no announce_text set in settings.ini)")
         print("Press Ctrl+C to stop.\n")
 
     async def event_message(self, message):
@@ -431,6 +513,7 @@ class Bot(commands.Bot):
         content = message.content.strip()
         if not content.startswith("!"):
             self.chat_counts[user] += 1
+            self.total_chat += 1
             return
 
         parts = content.split()
@@ -460,11 +543,23 @@ class Bot(commands.Bot):
             if not self.is_open:
                 return
             if self.can_reply(user, "help", bypass=mod):
+                if HELP_TEXT:       # a short help message written for this
+                    await message.channel.send(
+                        f"🤖 @{display} → " + HELP_TEXT.replace("{slots}", str(self.slots_left()))
+                    )
+                elif ANNOUNCE_TEXT:   # otherwise the full rules/requirements message
+                    await message.channel.send(ANNOUNCE_TEXT.replace("{slots}", str(self.slots_left())))
+                else:
+                    await message.channel.send(
+                        f"🤖 @{display} → Type !enter to join and !slots to see the open spots."
+                    )
+            return
+        if cmd == "!discord":
+            if self.can_reply(user, "discord", bypass=mod):
                 await message.channel.send(
-                    f"🤖 @{display} → Type !enter to join and !slots to see the open spots."
+                    f"🤖 @{display} → Join the CRU Discord: https://discord.gg/SHeMBTQnbz"
                 )
             return
-
         if cmd == "!enter":
             await self.handle_enter(message, user, display)
             return
@@ -504,6 +599,15 @@ class Bot(commands.Bot):
             if self.can_reply(user, "closed"):
                 await message.channel.send(f"🤖 @{display} → Entries are currently closed.")
             print(f"[CLOSED] {user} tried to enter")
+            return
+
+        # Live-only: entries are accepted only while the stream is live. If Twitch can't tell us (None), let people in.
+        if ENTER_ONLY_WHEN_LIVE and await self.is_live() is False:
+            if self.can_reply(user, "offline"):
+                await message.channel.send(
+                    f"🤖 @{display} → Entries are only open while the stream is live. Come back when we're live!"
+                )
+            print(f"[OFFLINE] {user} tried to enter while the stream is offline")
             return
 
         # Only subscribers get the extra entry(ies); being a VIP or mod alone isn't enough
@@ -557,7 +661,10 @@ class Bot(commands.Bot):
         text += f" {self.slots_left()} slots left!"
         if n < limit:
             text += " As a subscriber you can type !enter once more."
-        await message.channel.send(f"🤖 @{display} → {text}")
+        reply = f"🤖 @{display} → {text}"
+        if ENTER_BLURB and len(reply) + 1 + len(ENTER_BLURB) <= 480:
+            reply += " " + ENTER_BLURB
+        await message.channel.send(reply)
         print(f"[ADDED] {user} entry #{n} (total: {len(entries)}/{MAX_COUNT})")
 
         # Log the details. This never affects the entry itself, even if something goes wrong here.
@@ -616,8 +723,8 @@ class Bot(commands.Bot):
         if cmd == "!help":
             status = "OPEN" if self.is_open else "CLOSED"
             await send(
-                f"🤖 Status: {status} | Commands: !open, !close, !reset, !remove <name>, "
-                f"!count, !check <name>, !send log, !send list, !ignore <name>, !unignore <name> | "
+                f"🤖 Status: {status} | Commands: !close, !open, !reset, !remove <name>, "
+                f"!count, !check <name>, !send log|list, !announce on|off|now, !ignore <name>, !unignore <name> | "
                 f"{self.slots_left()} slots open"
             )
 
@@ -626,7 +733,7 @@ class Bot(commands.Bot):
                 await send("🤖 Entries are already closed.")
                 return
             self.is_open = False
-            save_state(self.is_open)
+            save_state(self.is_open, self.announce_on)
             await send(f"🤖 Entries are now CLOSED. {len(entries)} entries.")
             print(f"[MOD] {user} closed entries")
 
@@ -635,7 +742,7 @@ class Bot(commands.Bot):
                 await send("🤖 Entries are already open.")
                 return
             self.is_open = True
-            save_state(self.is_open)
+            save_state(self.is_open, self.announce_on)
             await send(f"🤖 Entries are now OPEN! {self.slots_left()} slots left. Type !enter to join!")
             print(f"[MOD] {user} opened entries")
 
@@ -651,6 +758,9 @@ class Bot(commands.Bot):
 
         elif cmd == "!send":
             await self.handle_send(message, args, user)
+
+        elif cmd == "!announce":
+            await self.handle_announce(message, args, user)
 
         elif cmd == "!remove":
             if not args:
@@ -780,6 +890,101 @@ class Bot(commands.Bot):
         text = (f"🤖 {info.get('display_name') or name}: {created} | {follow_txt} | "
                 f"{chat_msgs} chat msgs seen | {counts.get(name, 0)} entries | {role_txt} | {flag_txt}")
         await send(text[:490])
+
+    # ---------- live check ----------
+    async def is_live(self):
+        """True = the channel is streaming, False = offline, None = couldn't tell.
+        The answer is remembered for 60 seconds, so a burst of !enter messages makes one Twitch request, not 100.
+        If Twitch can't be reached, the last answer is used for up to 10 minutes."""
+        if self._live_lock is None:
+            self._live_lock = asyncio.Lock()
+        async with self._live_lock:
+            now = time.monotonic()
+            if self._live_cache and now - self._live_cache[1] < 60:
+                return self._live_cache[0]
+            # Twitch just failed to answer: don't make every !enter wait on it again for the next 30 seconds
+            if now - self._live_failed_at < 30:
+                if self._live_cache and now - self._live_cache[1] < 600:
+                    return self._live_cache[0]
+                return None
+            data = await self.api_get("streams", {"user_id": BROADCASTER_ID})
+            if data is None:
+                self._live_failed_at = time.monotonic()
+                if self._live_cache and now - self._live_cache[1] < 600:
+                    return self._live_cache[0]
+                return None
+            live = any(s.get("type") == "live" for s in data.get("data", []))
+            self._live_cache = (live, time.monotonic())
+            return live
+
+    # ---------- timed announcement ----------
+    def reset_announce_clock(self):
+        self._announce_anchor = time.monotonic()
+        self._announce_base = self.total_chat
+
+    async def post_announcement(self) -> bool:
+        channel = self.get_channel(CHANNEL)
+        if channel is None:
+            print("[ANNOUNCE] Couldn't find the channel to post in.")
+            return False
+        await channel.send(ANNOUNCE_TEXT.replace("{slots}", str(self.slots_left())))
+        print("[ANNOUNCE] posted")
+        return True
+
+    async def announce_loop(self):
+        """Posts the announcement when BOTH enough time has passed AND enough viewers have chatted since the last one.
+        The clock only runs while announcing is possible (on, entries open and not full, and live if required),
+        so after the stream starts you get the first announcement a full interval later, not instantly."""
+        self.reset_announce_clock()
+        while True:
+            await asyncio.sleep(ANNOUNCE_CHECK_SECONDS)
+            try:
+                eligible = self.announce_on and self.is_open and self.slots_left() > 0
+                if eligible and ANNOUNCE_ONLY_WHEN_LIVE:
+                    eligible = (await self.is_live()) is True
+                if not eligible:
+                    self.reset_announce_clock()
+                    continue
+                waited = time.monotonic() - self._announce_anchor
+                if waited >= ANNOUNCE_MINUTES * 60 and self.total_chat - self._announce_base >= ANNOUNCE_MIN_MESSAGES:
+                    await self.post_announcement()
+                    self.reset_announce_clock()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"[ANNOUNCE] problem: {e}")
+
+    async def handle_announce(self, message, args: list, user: str):
+        """!announce on / off / now (or just !announce for the status)."""
+        send = message.channel.send
+        what = args[0].lower() if args else ""
+        if what == "on":
+            self.announce_on = True
+            save_state(self.is_open, self.announce_on)
+            self.reset_announce_clock()
+            note = "" if ANNOUNCE_TEXT else " (but no announce_text is set in settings.ini, so nothing will post)"
+            await send(f"🤖 Announcements are ON.{note}")
+            print(f"[MOD] {user} turned announcements on")
+        elif what == "off":
+            self.announce_on = False
+            save_state(self.is_open, self.announce_on)
+            await send("🤖 Announcements are OFF.")
+            print(f"[MOD] {user} turned announcements off")
+        elif what == "now":
+            if not ANNOUNCE_TEXT:
+                await send("🤖 No announce_text is set in settings.ini.")
+                return
+            if await self.post_announcement():
+                self.reset_announce_clock()
+            print(f"[MOD] {user} posted the announcement")
+        else:
+            state = "ON" if self.announce_on else "OFF"
+            if not ANNOUNCE_TEXT:
+                await send("🤖 Announcements are off: no announce_text is set in settings.ini.")
+                return
+            live = ", only while live" if ANNOUNCE_ONLY_WHEN_LIVE else ""
+            await send(f"🤖 Announcements are {state} (every {ANNOUNCE_MINUTES} min, after at least "
+                       f"{ANNOUNCE_MIN_MESSAGES} chat messages{live}). Use !announce on, off or now.")
 
     # ---------- !send (Discord DM) ----------
     async def handle_send(self, message, args: list, user: str):

@@ -3,3 +3,4 @@ Create script install.txt
 live_enter_collector.py
 settings.ini
 enter_collector_*
+watchdog.log

@@ -51,6 +51,14 @@ If `settings.ini` is missing, the script creates a template and exits. If a valu
 | `user_cooldown` | `30` | Seconds before the bot answers the same user again for the same command |
 | `global_cooldown` | `5` | Seconds between any two bot answers of the same kind |
 | `send_cooldown` | `60` | Seconds a person must wait between `!send` requests |
+| `enter_only_when_live` | `true` | `!enter` only works while the stream is live (needs `broadcaster_id`) |
+| `enter_blurb` | empty | Short reminder added to the end of every successful `!enter` reply |
+| `help_text` | empty | What viewers get when they type `!help` (falls back to `announce_text`) |
+| `announce_text` | empty | The timed chat announcement (empty = no announcements). `{slots}` shows open slots |
+| `announce_minutes` | `30` | Minimum minutes between announcements |
+| `announce_min_messages` | `10` | Viewer chat messages needed since the last announcement |
+| `announce_only_when_live` | `true` | Only announce while the stream is live |
+| `announce_start_on` | `true` | Whether announcements are on before a mod has used `!announce on/off` |
 | `min_account_age_days` | `30` | Flag accounts younger than this (0 = off) |
 | `min_follow_hours` | `24` | Flag people who followed less than this many hours before entering (0 = off) |
 | `min_chat_messages` | `1` | Flag people with fewer normal chat messages than this (0 = off) |
@@ -97,6 +105,20 @@ Things to know:
 - If the CSV is open in Excel and can't be written to, the entry still counts and the rows are saved the next time the file is available. Close the file or use a copy.
 - `!reset confirm` also moves the log to a timestamped backup, so each giveaway starts with a fresh log.
 
+### Live-only entries and giveaway announcements
+
+**Live-only entries.** With `enter_only_when_live = true`, `!enter` only works while the stream is live. Offline, viewers are told entries open when you're live. Mod commands always work. The bot asks Twitch whether the channel is live and remembers the answer for a minute, so a burst of `!enter` messages doesn't hammer Twitch. If Twitch can't be reached, the bot uses its last answer for up to 10 minutes, and after that lets entries through rather than blocking everyone.
+
+**Giveaway messages.** Three optional texts in `settings.ini` (one line each, `{slots}` is replaced with the open slot count):
+
+- `announce_text`: the full message, posted to chat on a timer.
+- `enter_blurb`: a short reminder added to the end of each successful `!enter` reply.
+- `help_text`: what viewers get from `!help` while entries are open.
+
+**How the timer decides when to post.** The announcement goes out only when **both** are true: at least `announce_minutes` have passed **and** at least `announce_min_messages` normal viewer chat messages have come in since the last one. Commands and the bot's own messages don't count, so a quiet or dead chat is never spammed. It only runs while entries are open, not full, and (by default) the stream is live. When any of those stops being true, the clock and message count restart, so after a stream starts the first announcement comes a full interval later and only once viewers are chatting. The timer also starts fresh each time the bot starts.
+
+Mods can control it from chat with `!announce on`, `!announce off`, `!announce now` (post immediately) or `!announce` (show the status). The on/off choice is remembered between runs.
+
 ### Sending the list or log to Discord (`!send`)
 
 A broadcaster or mod can type `!send list` or `!send log` in chat and the bot sends the current file as an **attachment in a Discord DM**. They click the file to download it. Each request sends a fresh copy with a timestamp in the file name, so older copies stay in the DM history.
@@ -131,7 +153,7 @@ When the script starts, it prints which Discord account each ID belongs to (for 
 | --- | --- |
 | `!enter` | Add yourself to the list |
 | `!slots` | Show entries used and slots left |
-| `!help` | Short instructions (only answers while entries are open) |
+| `!help` | Short instructions from `help_text` (only answers while entries are open) |
 
 **Mods and the broadcaster**
 
@@ -141,6 +163,7 @@ When the script starts, it prints which Discord account each ID belongs to (for 
 | `!count` | Entries, number of people, slots left, and open/closed status |
 | `!check <name>` | Look up one account: age, follow date, chat messages seen, entries, role, and any flags |
 | `!send log` / `!send list` | DM the current log or entries list to your Discord account (only for people in `[send_permissions]`) |
+| `!announce on` / `off` / `now` | Turn the timed announcement on or off, or post it right now. `!announce` alone shows the status |
 | `!remove <name>` | Remove all of that person's entries |
 | `!reset` | Shows a warning. Use `!reset confirm` to clear the list; the old list and log are saved first as `<file>_backup_<timestamp>` copies |
 | `!ignore <name>` / `!unignore <name>` | Block or unblock a user (they stay on the list until you `!remove` them) |
@@ -152,6 +175,24 @@ Mod commands typed by anyone else are silently ignored.
 
 The bot answers the same user at most once per `user_cooldown` seconds per command, and any command at most once per `global_cooldown` seconds overall. Mods are exempt. This only limits the bot's **replies**: every valid new entry is always recorded, even when many people type `!enter` at the same moment. Throttled replies are dropped, not queued.
 
+### Keeping it running on Windows (watchdog)
+
+`run_enter_collector.bat` starts the bot and restarts it a few seconds after it stops or crashes. Each stop is written to `watchdog.log` with the time and exit code. If the bot stops because of a problem in `settings.ini` (exit code 2), the watchdog doesn't loop. It shows the message and waits so you can fix the file.
+
+To start it automatically with Windows Task Scheduler (**Create Task**, not Basic Task; menu wording may vary slightly by Windows version):
+
+1. **General:** give it a name. "Run only when user is logged on" lets you see the console window.
+2. **Triggers:** add one, **At log on** (or **At startup** if the PC runs without anyone logged in).
+3. **Actions:** **Start a program**, browse to `run_enter_collector.bat`, and set **Start in** to the folder that holds the script and `settings.ini`.
+4. **Settings:** set "If the task is already running, do not start a new instance". Also **untick "Stop the task if it runs longer than 3 days"**, which is on by default and would stop the bot after 3 days.
+
+What it does and doesn't cover:
+
+- It restarts the bot when it **exits**. The Twitch library already reconnects on its own if Twitch drops the connection, so a restart is only needed when the whole program stops.
+- Entries, the open/closed state, the ignore list and whether announcements are on are all saved on disk and survive a restart. Chat activity counts (used for the "no chat" flag) and the announcement timer start over.
+- Run **only one copy** of the bot (or watchdog) at a time, or it will answer twice in chat.
+- Add `watchdog.log` to `.gitignore`.
+
 ### Files it creates
 
 | File | Purpose |
@@ -159,7 +200,7 @@ The bot answers the same user at most once per `user_cooldown` seconds per comma
 | `settings.ini` | Your settings (private, not committed) |
 | entries file | The list of entries. Open it to copy names into your wheel |
 | ignored file | Ignored users |
-| state file | Open/closed status |
+| state file | Open/closed status and whether announcements are on |
 | log file | The review log (CSV) described above |
 
 These runtime files, and the timestamped backups made by `!reset`, should be listed in `.gitignore`. A pattern like `enter_collector_*` covers all of them as long as the file names start that way. If any were committed before being ignored, run `git rm --cached <file>` once to stop tracking them.
