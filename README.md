@@ -6,7 +6,7 @@ Currently included:
 
 | Script | What it does |
 | --- | --- |
-| `enter_collector.py` | Collects `!enter` entries from chat into a text file (for a giveaway / wheel spin), with slot limits, follower checks, subscriber bonus entries and mod controls. |
+| `enter_collector.py` | Collects `!enter` entries from chat into a text file (for a giveaway / wheel spin), with slot limits, follower checks, subscriber bonus entries, mod controls, and a review log that flags suspicious accounts. |
 
 ---
 
@@ -39,9 +39,10 @@ If `settings.ini` is missing, the script creates a template and exits. If a valu
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `output_file` | `enter_collector_entries.txt` | The entry list, one line per entry |
-| `ignore_file` | `enter_collector_ignored.txt` | Users the bot ignores (managed with `!ignore` / `!unignore`) |
+| `output_file` | `entries.txt` | The entry list, one line per entry |
+| `ignore_file` | `ignored.txt` | Users the bot ignores (managed with `!ignore` / `!unignore`) |
 | `state_file` | `enter_collector_state.txt` | Remembers whether entries were open or closed |
+| `log_file` | `enter_collector_log.csv` | Review log with details about every entry (see below) |
 | `check_followers` | `true` | Only followers, subscribers, VIPs and mods can enter |
 | `max_count` | `100` | Maximum **total** entries (hard cap) |
 | `entries_per_user` | `1` | Entries per normal user |
@@ -49,6 +50,10 @@ If `settings.ini` is missing, the script creates a template and exits. If a valu
 | `start_open` | `true` | Open/closed state to use before the state file exists |
 | `user_cooldown` | `30` | Seconds before the bot answers the same user again for the same command |
 | `global_cooldown` | `5` | Seconds between any two bot answers of the same kind |
+| `min_account_age_days` | `30` | Flag accounts younger than this (0 = off) |
+| `min_follow_hours` | `24` | Flag people who followed less than this many hours before entering (0 = off) |
+| `min_chat_messages` | `1` | Flag people with fewer normal chat messages than this (0 = off) |
+| `flag_profile_signals` | `true` | Also flag a default profile picture or an empty bio |
 
 File names are relative to the script's folder (absolute paths also work).
 
@@ -61,6 +66,33 @@ File names are relative to the script's folder (absolute paths also work).
 - **Ignored users** get no response at all.
 
 Each entry uses one slot, so a subscriber's second entry counts toward `max_count`. The entry file never goes past `max_count` lines, and a subscriber's name appears on two lines (two spots on the wheel).
+
+### Entry log and suspicious-account flags
+
+For a large giveaway you want to weed out throwaway accounts made just to enter. The bot keeps two separate files:
+
+- **The entries file** has only usernames, one per line. It's the clean list you copy into Discord and the wheel page.
+- **The log (`enter_collector_log.csv`)** has one row per entry for you to review. Open it in Excel or Google Sheets and sort by `flag_count`.
+
+Each row records the time of entry, username, entry number, account creation date and age in days, the date they followed this channel and for how long, whether they're a subscriber/VIP/mod, account type (affiliate/partner), how many normal chat messages they sent before entering, a list of flags, and a link to their Twitch profile. Removals (`!remove`) are also logged as a `removed` row.
+
+**Flags only mark entries. They never block anyone.** Everyone who qualifies is still entered. You review the flagged rows, click through to the profile when something looks off (that's where you can see their own follower count, whether they've ever streamed, and so on), and use `!remove <name>` on the ones that look fake. That frees the slot for a real viewer while entries are open, and the entries file is then your final list.
+
+The flags are:
+
+- account younger than `min_account_age_days`
+- followed less than `min_follow_hours` before entering
+- fewer than `min_chat_messages` normal chat messages while the bot was running
+- default profile picture / empty bio (if `flag_profile_signals` is on)
+- profile lookup failed (the entry still counts; check that account by hand)
+
+Things to know:
+
+- **Twitch doesn't let a bot see how many followers a viewer has** unless that viewer's own channel authorized the app, so that number isn't in the log. The profile link column is there so you can look at the few flagged accounts yourself.
+- **Chat activity is only counted while the script is running** (it isn't saved between restarts). Start the bot well before the giveaway so regulars build up a count.
+- The follow date needs `broadcaster_id` in `settings.ini` and the bot account to be a moderator. Without them, that column stays blank.
+- If the CSV is open in Excel and can't be written to, the entry still counts and the rows are saved the next time the file is available. Close the file or use a copy.
+- `!reset confirm` also moves the log to a timestamped backup, so each giveaway starts with a fresh log.
 
 ### Commands
 
@@ -78,8 +110,9 @@ Each entry uses one slot, so a subscriber's second entry counts toward `max_coun
 | --- | --- |
 | `!open` / `!close` | Open or close entries (saved, so it survives a restart) |
 | `!count` | Entries, number of people, slots left, and open/closed status |
+| `!check <name>` | Look up one account: age, follow date, chat messages seen, entries, role, and any flags |
 | `!remove <name>` | Remove all of that person's entries |
-| `!reset` | Shows a warning. Use `!reset confirm` to clear the list; the old list is saved first as `<entries file>_backup_<timestamp>.txt` |
+| `!reset` | Shows a warning. Use `!reset confirm` to clear the list; the old list and log are saved first as `<file>_backup_<timestamp>` copies |
 | `!ignore <name>` / `!unignore <name>` | Block or unblock a user (they stay on the list until you `!remove` them) |
 | `!help` | Status, the command list, and open slots |
 
@@ -94,11 +127,12 @@ The bot answers the same user at most once per `user_cooldown` seconds per comma
 | File | Purpose |
 | --- | --- |
 | `settings.ini` | Your settings (private, not committed) |
-| enter_collector_entries file | The list of entries. Open it to copy names into your wheel |
-| enter_collector_ignored file | Ignored users |
-| enter_collector_state file | Open/closed status |
+| entries file | The list of entries. Open it to copy names into your wheel |
+| ignored file | Ignored users |
+| state file | Open/closed status |
+| log file | The review log (CSV) described above |
 
-These runtime files are listed in `.gitignore`. If any of them were committed before being ignored, run `git rm --cached <file>` once to stop tracking them.
+These runtime files, and the timestamped backups made by `!reset`, should be listed in `.gitignore`. A pattern like `enter_collector_*` covers all of them as long as the file names start that way. If any were committed before being ignored, run `git rm --cached <file>` once to stop tracking them.
 
 ### Notes
 
