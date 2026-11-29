@@ -1,8 +1,10 @@
 import configparser
+import csv
+import re
 import sys
 import time
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import aiohttp
@@ -11,7 +13,7 @@ from twitchio.ext import commands
 # pip install twitchio==2.10.0
 # All settings (token, client ID, channel, limits, file names...) live in settings.ini.
 # If settings.ini doesn't exist yet, this script creates one for you to fill in.
-# For the follower check, the account that owns the token must be a moderator of the channel (or the broadcaster).
+# For the follower lookups, the account that owns the token must be a moderator of the channel (or the broadcaster).
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SETTINGS_NAME = "settings.ini"
@@ -25,7 +27,7 @@ SETTINGS_TEMPLATE = """\
 #
 # Token + Client ID: https://twitchtokengenerator.com
 #   Log in as the bot account and request these scopes: chat:read, chat:edit, moderator:read:followers
-#   (the bot account must be a moderator of the channel for the follower check to work).
+#   (the bot account must be a moderator of the channel for the follower lookups to work).
 # Broadcaster ID: https://www.streamweasels.com/tools/convert-twitch-username-to-user-id/
 #
 # Lines starting with # are comments. Changes take effect the next time a script is started.
@@ -39,7 +41,7 @@ client_id = xxxxxxxxxxxxxxxxxxxxxxx
 nick = insider46_og
 # The channel to watch (lowercase, no #)
 channel = untouchablecru
-# Numeric ID of the channel (only needed when check_followers = true)
+# Numeric ID of the channel (needed for follower checks and for the follow date in the log)
 broadcaster_id = xxxxxxxx
 
 [enter_collector]
@@ -49,6 +51,8 @@ output_file = entries.txt
 ignore_file = ignored.txt
 # Remembers whether entries were open or closed between runs (written by the bot)
 state_file = enter_collector_state.txt
+# Spreadsheet-style log (CSV) with details about every entry, for you to review. Open it in Excel/Sheets.
+log_file = enter_collector_log.csv
 # true = only followers, subscribers, VIPs and mods can enter
 check_followers = true
 # Maximum TOTAL entries (a subscriber's second entry uses a slot too)
@@ -63,6 +67,16 @@ start_open = true
 user_cooldown = 30
 # Flood protection: seconds between any two bot answers of the same kind
 global_cooldown = 5
+
+# ---- Suspicious-account flags (these only FLAG entries in the log; nobody is ever blocked by them) ----
+# Flag accounts younger than this many days (0 = don't flag on age)
+min_account_age_days = 30
+# Flag people who followed less than this many hours before entering (0 = off)
+min_follow_hours = 24
+# Flag people who sent fewer than this many normal chat messages (not commands) while the bot was running (0 = off)
+min_chat_messages = 1
+# Also flag accounts that still have the default profile picture or an empty bio
+flag_profile_signals = true
 """
 
 
@@ -117,9 +131,10 @@ CHANNEL = _get("twitch", "channel", "", required=True).lower().lstrip("#")
 BROADCASTER_ID = _get("twitch", "broadcaster_id", "")
 
 SECTION = "enter_collector"
-file_path = _resolve(_get(SECTION, "output_file", "enter_collector_entries.txt"))
-ignore_path = _resolve(_get(SECTION, "ignore_file", "enter_collector_ignored.txt"))
+file_path = _resolve(_get(SECTION, "output_file", "entries.txt"))
+ignore_path = _resolve(_get(SECTION, "ignore_file", "ignored.txt"))
 state_path = _resolve(_get(SECTION, "state_file", "enter_collector_state.txt"))
+log_path = _resolve(_get(SECTION, "log_file", "enter_collector_log.csv"))
 CHECK_FOLLOWERS = _get(SECTION, "check_followers", True, bool)
 MAX_COUNT = _get(SECTION, "max_count", 100, int)
 ENTRIES_PER_USER = _get(SECTION, "entries_per_user", 1, int)
@@ -127,6 +142,10 @@ SUBSCRIBER_ENTRIES = _get(SECTION, "subscriber_entries", 2, int)
 START_OPEN = _get(SECTION, "start_open", True, bool)
 USER_COOLDOWN = _get(SECTION, "user_cooldown", 30, int)
 GLOBAL_COOLDOWN = _get(SECTION, "global_cooldown", 5, int)
+MIN_ACCOUNT_AGE_DAYS = _get(SECTION, "min_account_age_days", 30, int)
+MIN_FOLLOW_HOURS = _get(SECTION, "min_follow_hours", 24, int)
+MIN_CHAT_MESSAGES = _get(SECTION, "min_chat_messages", 1, int)
+FLAG_PROFILE_SIGNALS = _get(SECTION, "flag_profile_signals", True, bool)
 
 # Catch placeholders and obviously bad values before connecting
 for _label, _value in (("token", TOKEN), ("client_id", CLIENT_ID)):
@@ -140,6 +159,8 @@ if ENTRIES_PER_USER < 1 or SUBSCRIBER_ENTRIES < 1:
     _problems.append("[enter_collector] entries_per_user and subscriber_entries must be at least 1")
 if USER_COOLDOWN < 0 or GLOBAL_COOLDOWN < 0:
     _problems.append("[enter_collector] cooldowns can't be negative")
+if MIN_ACCOUNT_AGE_DAYS < 0 or MIN_FOLLOW_HOURS < 0 or MIN_CHAT_MESSAGES < 0:
+    _problems.append("[enter_collector] the flag thresholds can't be negative (use 0 to turn one off)")
 
 if _problems:
     sys.exit(
@@ -149,7 +170,16 @@ if _problems:
 if not TOKEN.startswith("oauth:"):
     TOKEN = "oauth:" + TOKEN
 
-MOD_COMMANDS = {"!open", "!close", "!reset", "!remove", "!count", "!ignore", "!unignore", "!help"}
+# The follow date needs a real broadcaster ID (it is optional when check_followers is off)
+CAN_LOOKUP_FOLLOWS = bool(BROADCASTER_ID) and "xxxx" not in BROADCASTER_ID.lower()
+
+MOD_COMMANDS = {"!open", "!close", "!reset", "!remove", "!count", "!check", "!ignore", "!unignore", "!help"}
+
+CSV_COLUMNS = [
+    "timestamp", "event", "username", "entry_number", "account_created", "account_age_days",
+    "followed_since", "days_following", "subscriber", "vip", "mod", "account_type",
+    "chat_messages_before_entry", "flag_count", "flags", "profile_link",
+]
 
 
 # ---------------------------------------------------------------- files
@@ -211,6 +241,76 @@ def is_subscriber(author) -> bool:
     return bool(author.is_subscriber or "subscriber" in badges or "founder" in badges)
 
 
+# ---------------------------------------------------------------- account analysis (log + !check)
+def parse_time(value):
+    """Twitch timestamps look like 2025-09-12T03:44:11Z. Returns an aware datetime, or None."""
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
+def fmt_local(dt) -> str:
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def fmt_hours(hours: float) -> str:
+    if hours < 1:
+        return "under 1 hour"
+    if hours < 48:
+        return f"{hours:.0f} hour{'s' if round(hours) != 1 else ''}"
+    return f"{hours / 24:.0f} days"
+
+
+def analyze(info, follow, chat_msgs: int, now, entering: bool) -> dict:
+    """Turn the raw Twitch data into display fields plus a list of flags.
+    info: Twitch user record, {} if not found, None if the lookup failed.
+    follow: result of get_follow_info, or None if it wasn't looked up.
+    entering: True when describing someone at the moment they entered (changes the wording of flags)."""
+    flags = []
+    out = {"account_created": "", "account_age_days": "", "account_type": "",
+           "followed_since": "", "days_following": ""}
+
+    if info is None:
+        flags.append("profile lookup failed (check this account by hand)")
+    elif info:
+        created = parse_time(info.get("created_at"))
+        if created:
+            age_days = int((now - created).total_seconds() // 86400)
+            out["account_created"] = created.astimezone().strftime("%Y-%m-%d")
+            out["account_age_days"] = age_days
+            if MIN_ACCOUNT_AGE_DAYS > 0 and age_days < MIN_ACCOUNT_AGE_DAYS:
+                flags.append(f"account only {age_days} days old")
+        out["account_type"] = info.get("broadcaster_type") or ""
+        if FLAG_PROFILE_SIGNALS:
+            if "user-default-pictures" in (info.get("profile_image_url") or ""):
+                flags.append("default profile picture")
+            if not (info.get("description") or "").strip():
+                flags.append("empty bio")
+
+    if follow and follow.get("ok"):
+        if follow.get("following"):
+            fdt = parse_time(follow.get("followed_at"))
+            if fdt:
+                hours = max(0.0, (now - fdt).total_seconds() / 3600)
+                out["followed_since"] = fmt_local(fdt)
+                out["days_following"] = round(hours / 24, 1)
+                if MIN_FOLLOW_HOURS > 0 and hours < MIN_FOLLOW_HOURS:
+                    flags.append(f"followed only {fmt_hours(hours)} {'before entering' if entering else 'ago'}")
+        else:
+            out["followed_since"] = "not following"
+
+    if MIN_CHAT_MESSAGES > 0 and chat_msgs < MIN_CHAT_MESSAGES:
+        where = " before entering" if entering else ""
+        if chat_msgs == 0:
+            flags.append(f"no chat messages seen{where}")
+        else:
+            flags.append(f"only {chat_msgs} chat message{'s' if chat_msgs != 1 else ''} seen{where}")
+
+    out["flags"] = flags
+    return out
+
+
 # In-memory state. `entries` is every entry in order; `counts` is entries per user.
 entries = load_list(file_path)
 counts = Counter(entries)
@@ -235,6 +335,9 @@ class Bot(commands.Bot):
         self._last_user_reply = {}    # (user, key) -> time of last reply
         self._last_global_reply = {}  # key -> time of last reply
         self._pending = set()         # users whose follower check is currently running
+        self.chat_counts = Counter()  # normal (non-command) chat messages seen since the bot started
+        self.roles_seen = {}          # user -> badges seen on their latest message
+        self._unlogged = []           # log rows waiting to be written (e.g. the CSV was open in Excel)
 
     # ---------- helpers ----------
     def slots_left(self) -> int:
@@ -259,10 +362,13 @@ class Bot(commands.Bot):
         print(f"Connected as {self.nick} | Watching #{CHANNEL} for !enter")
         print(f"Settings: {SETTINGS_PATH}")
         print(f"Entries will be written to: {file_path}")
+        print(f"Entry log (CSV): {log_path}")
         print(f"Max entries: {MAX_COUNT} | Per user: {ENTRIES_PER_USER} | Subscribers: {SUBSCRIBER_ENTRIES}")
         print(f"Entries are {state} (from {self._state_source}) | Follower check: {'ON' if CHECK_FOLLOWERS else 'OFF'}")
-        if CHECK_FOLLOWERS:
+        if CAN_LOOKUP_FOLLOWS:
             await self.verify_follower_access()
+        else:
+            print("No broadcaster_id set: the log's follow date will be blank.")
         print("Press Ctrl+C to stop.\n")
 
     async def event_message(self, message):
@@ -270,16 +376,26 @@ class Bot(commands.Bot):
         if message.echo or message.author is None:
             return
 
+        user = message.author.name.lower()
+        display = message.author.name
+        mod = is_privileged(message.author)
+
+        # Remember roles and count normal chat (used for the log and !check)
+        self.roles_seen[user] = {
+            "subscriber": is_subscriber(message.author),
+            "vip": bool(message.author.is_vip),
+            "mod": bool(message.author.is_mod),
+            "broadcaster": bool(message.author.is_broadcaster),
+        }
+
         content = message.content.strip()
         if not content.startswith("!"):
+            self.chat_counts[user] += 1
             return
 
         parts = content.split()
         cmd = parts[0].lower()
         args = parts[1:]
-        user = message.author.name.lower()
-        display = message.author.name
-        mod = is_privileged(message.author)
 
         # Ignored users get no response at all (mods/broadcaster can't be locked out)
         if not mod and user in ignored:
@@ -338,7 +454,7 @@ class Bot(commands.Bot):
     async def handle_enter(self, message, user: str, display: str):
         author = message.author
 
-        # The broadcaster runs the giveaway and doesn't enter it (add them to entries.txt by hand if needed)
+        # The broadcaster runs the giveaway and doesn't enter it (add them to the entries file by hand if needed)
         if author.is_broadcaster:
             print(f"[BROADCASTER] {user} typed !enter (broadcaster entries are not accepted)")
             return
@@ -362,20 +478,21 @@ class Bot(commands.Bot):
             return
 
         # Follower check (subscribers, VIPs and mods count as "followers or above", so they skip it)
+        follow = None
         if CHECK_FOLLOWERS and not (sub or author.is_mod or author.is_vip):
             self._pending.add(user)
             try:
-                result = await self.is_follower(author.id)
+                follow = await self.get_follow_info(author.id)
             finally:
                 self._pending.discard(user)
 
-            if result is None:
+            if not follow["ok"]:
                 if self.can_reply(user, "apierr"):
                     await message.channel.send(
                         f"🤖 @{display} → I couldn't verify your follow status right now. Try again in a moment."
                     )
                 return
-            if result is False:
+            if not follow["following"]:
                 if self.can_reply(user, "nofollow"):
                     await message.channel.send(
                         f"🤖 @{display} → You’re not following yet. Follow the channel and type !enter again."
@@ -394,12 +511,63 @@ class Bot(commands.Bot):
             f.write(user + "\n")
 
         n = counts[user]
+        entered_at = datetime.now(timezone.utc)
+        chat_msgs = self.chat_counts[user]
         text = "has been entered!" if n == 1 else f"has been entered again (entry #{n})!"
         text += f" {self.slots_left()} slots left!"
         if n < limit:
             text += " As a subscriber you can type !enter once more."
         await message.channel.send(f"🤖 @{display} → {text}")
         print(f"[ADDED] {user} entry #{n} (total: {len(entries)}/{MAX_COUNT})")
+
+        # Log the details. This never affects the entry itself, even if something goes wrong here.
+        try:
+            await self.log_entry(user, author, n, entered_at, chat_msgs, sub, follow)
+        except Exception as e:
+            print(f"[LOG] Couldn't log {user}: {e}")
+
+    # ---------- entry log ----------
+    def write_log(self, rows: list) -> None:
+        """Append rows to the CSV. If the file can't be written (e.g. it's open in Excel), keep the rows
+        and try again with the next entry."""
+        self._unlogged.extend(rows)
+        if not self._unlogged:
+            return
+        try:
+            new_file = not log_path.exists() or log_path.stat().st_size == 0
+            with open(log_path, "a", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS, extrasaction="ignore")
+                if new_file:
+                    writer.writeheader()
+                writer.writerows(self._unlogged)
+            self._unlogged.clear()
+        except OSError as e:
+            print(f"[LOG] Couldn't write {log_path.name} ({e}). If it's open in another program, close it. "
+                  f"{len(self._unlogged)} row(s) will be saved with the next entry.")
+
+    async def log_entry(self, user, author, entry_no, entered_at, chat_msgs, sub, follow):
+        info = await self.get_user_info(user_id=author.id)
+        if follow is None and CAN_LOOKUP_FOLLOWS:
+            follow = await self.get_follow_info(author.id)
+        a = analyze(info, follow, chat_msgs, entered_at, entering=True)
+        row = {
+            "timestamp": entered_at.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+            "event": "entry",
+            "username": user,
+            "entry_number": entry_no,
+            "subscriber": "yes" if sub else "no",
+            "vip": "yes" if author.is_vip else "no",
+            "mod": "yes" if author.is_mod else "no",
+            "chat_messages_before_entry": chat_msgs,
+            "flag_count": len(a["flags"]),
+            "flags": "; ".join(a["flags"]),
+            "profile_link": f"https://www.twitch.tv/{user}",
+        }
+        for key in ("account_created", "account_age_days", "followed_since", "days_following", "account_type"):
+            row[key] = a[key]
+        self.write_log([row])
+        if a["flags"]:
+            print(f"[FLAGGED] {user}: {'; '.join(a['flags'])}")
 
     # ---------- mod commands ----------
     async def handle_mod_command(self, message, cmd: str, args: list, user: str):
@@ -408,8 +576,8 @@ class Bot(commands.Bot):
         if cmd == "!help":
             status = "OPEN" if self.is_open else "CLOSED"
             await send(
-                f"🤖 Status: {status} | Commands: !enter, !open, !close, !reset, !remove <name>, "
-                f"!count, !ignore <name>, !unignore <name> | {self.slots_left()} slots open"
+                f"🤖 Status: {status} | Commands: !close, !open, !reset, !remove <name>, "
+                f"!count, !check <name>, !ignore <name>, !unignore <name> | {self.slots_left()} slots open"
             )
 
         elif cmd == "!close":
@@ -437,6 +605,9 @@ class Bot(commands.Bot):
                 f"{self.slots_left()} slots left. Entries are {status}."
             )
 
+        elif cmd == "!check":
+            await self.handle_check(message, args)
+
         elif cmd == "!remove":
             if not args:
                 await send("🤖 Usage: !remove <name>")
@@ -449,6 +620,13 @@ class Bot(commands.Bot):
             entries[:] = [e for e in entries if e != name]
             save_list(file_path, entries)
             plural = "entry" if removed == 1 else "entries"
+            self.write_log([{
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "event": "removed",
+                "username": name,
+                "flags": f"removed by {user} ({removed} {plural})",
+                "profile_link": f"https://www.twitch.tv/{name}",
+            }])
             await send(f"🤖 Removed {removed} {plural} for {name}. {self.slots_left()} slots left.")
             print(f"[MOD] {user} removed {name} ({removed} {plural}; total: {len(entries)}/{MAX_COUNT})")
 
@@ -457,14 +635,23 @@ class Bot(commands.Bot):
             if not args or args[0].lower() != "confirm":
                 await send(
                     f"🤖 This clears all {len(entries)} entries. Type !reset confirm to proceed "
-                    f"(the old list is saved as a backup file first)."
+                    f"(the old list and log are saved as backup files first)."
                 )
                 return
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             if file_path.exists() and entries:
-                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                 backup = file_path.with_name(f"{file_path.stem}_backup_{stamp}{file_path.suffix}")
                 file_path.replace(backup)
                 print(f"[MOD] Old list saved to {backup.name}")
+            self.write_log([])  # flush anything still waiting to be written before the log is moved
+            if log_path.exists():
+                try:
+                    log_backup = log_path.with_name(f"{log_path.stem}_backup_{stamp}{log_path.suffix}")
+                    log_path.replace(log_backup)
+                    print(f"[MOD] Old log saved to {log_backup.name}")
+                except OSError as e:
+                    print(f"[LOG] Couldn't move the old log ({e}). Close it if it's open; new rows will be "
+                          f"added to the old file until you do.")
             entries.clear()
             counts.clear()
             save_list(file_path, entries)
@@ -501,52 +688,116 @@ class Bot(commands.Bot):
             await send(f"🤖 No longer ignoring {name}.")
             print(f"[MOD] {user} unignored {name}")
 
-    # ---------- follower check ----------
+    async def handle_check(self, message, args: list):
+        """!check <name>: show one account's age, follow date, chat activity and flags."""
+        send = message.channel.send
+        if not args:
+            await send("🤖 Usage: !check <name>")
+            return
+        name = clean_name(args[0])
+        if not re.fullmatch(r"[a-z0-9_]{1,25}", name):
+            await send(f"🤖 '{name}' isn't a valid Twitch username.")
+            return
+
+        info = await self.get_user_info(login=name)
+        if info is None:
+            await send(f"🤖 I couldn't look up {name} right now. Try again in a moment.")
+            return
+        if not info:
+            await send(f"🤖 No Twitch account named {name}.")
+            return
+
+        follow = await self.get_follow_info(info["id"]) if CAN_LOOKUP_FOLLOWS else None
+        chat_msgs = self.chat_counts.get(name, 0)
+        a = analyze(info, follow, chat_msgs, datetime.now(timezone.utc), entering=False)
+
+        if a["account_created"]:
+            created = f"created {a['account_created']} ({a['account_age_days']} days old)"
+        else:
+            created = "creation date unknown"
+        if follow is None:
+            follow_txt = "follow status not checked"
+        elif not follow["ok"]:
+            follow_txt = "follow status unknown"
+        elif follow["following"]:
+            follow_txt = f"following since {a['followed_since']} ({a['days_following']} days)"
+        else:
+            follow_txt = "NOT following"
+
+        roles = self.roles_seen.get(name)
+        if roles is None:
+            role_txt = "not seen in chat yet"
+        else:
+            names = [label for key, label in (("broadcaster", "broadcaster"), ("mod", "mod"),
+                                              ("vip", "VIP"), ("subscriber", "subscriber")) if roles[key]]
+            role_txt = ", ".join(names) if names else "regular viewer"
+
+        flag_txt = ("Flags: " + "; ".join(a["flags"])) if a["flags"] else "No flags."
+        text = (f"🤖 {info.get('display_name') or name}: {created} | {follow_txt} | "
+                f"{chat_msgs} chat msgs seen | {counts.get(name, 0)} entries | {role_txt} | {flag_txt}")
+        await send(text[:490])
+
+    # ---------- Twitch API ----------
     def _api_headers(self) -> dict:
         return {
             "Client-ID": CLIENT_ID,
             "Authorization": f"Bearer {TOKEN.replace('oauth:', '')}"
         }
 
+    async def api_get(self, endpoint: str, params: dict):
+        """GET from the Twitch Helix API. Returns the parsed JSON, or None if anything went wrong."""
+        url = f"https://api.twitch.tv/helix/{endpoint}"
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.get(url, headers=self._api_headers(), params=params) as resp:
+                    if resp.status == 200:
+                        return await resp.json()
+                    text = await resp.text()
+                    print(f"API Error {resp.status} on {endpoint}: {text}")
+                    return None
+        except Exception as e:
+            print(f"API request to {endpoint} failed: {e}")
+            return None
+
+    async def get_user_info(self, user_id=None, login=None):
+        """Twitch profile: created_at, broadcaster_type, description, profile_image_url...
+        Returns the record, {} if no such user, or None if the lookup failed."""
+        params = {"id": user_id} if user_id else {"login": login}
+        data = await self.api_get("users", params)
+        if data is None:
+            return None
+        users = data.get("data", [])
+        return users[0] if users else {}
+
+    async def get_follow_info(self, user_id) -> dict:
+        """Does this user follow the channel? ok=False means we couldn't tell (API/network error)."""
+        data = await self.api_get("channels/followers", {"broadcaster_id": BROADCASTER_ID, "user_id": user_id})
+        if data is None:
+            return {"ok": False, "following": False, "followed_at": None}
+        rows = data.get("data", [])
+        if rows:
+            return {"ok": True, "following": True, "followed_at": rows[0].get("followed_at")}
+        return {"ok": True, "following": False, "followed_at": None}
+
     async def verify_follower_access(self):
         """Startup self-test so a bad token/permission shows up here instead of as confusing chat replies."""
         url = "https://api.twitch.tv/helix/channels/followers"
         params = {"broadcaster_id": BROADCASTER_ID, "first": 1}
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.get(url, headers=self._api_headers(), params=params) as resp:
                     if resp.status == 200:
-                        print("Follower check: OK (token can read this channel's followers)")
+                        print("Follower lookup: OK (token can read this channel's followers)")
                     elif resp.status == 401:
-                        print("Follower check: FAILED (401). The token was rejected: it may be expired, "
+                        print("Follower lookup: FAILED (401). The token was rejected: it may be expired, "
                               "belong to a different Client ID, or be missing the moderator:read:followers scope.")
                     elif resp.status == 403:
-                        print("Follower check: FAILED (403). The account that owns the token must be the "
+                        print("Follower lookup: FAILED (403). The account that owns the token must be the "
                               "broadcaster or a moderator of the channel.")
                     else:
-                        print(f"Follower check: FAILED ({resp.status}): {await resp.text()}")
+                        print(f"Follower lookup: FAILED ({resp.status}): {await resp.text()}")
         except Exception as e:
-            print(f"Follower check self-test failed: {e}")
-
-    async def is_follower(self, user_id: str):
-        """True = follows, False = does not follow, None = couldn't tell (API/network error)."""
-        url = "https://api.twitch.tv/helix/channels/followers"
-        params = {
-            "broadcaster_id": BROADCASTER_ID,
-            "user_id": user_id
-        }
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, headers=self._api_headers(), params=params) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        return len(data.get("data", [])) > 0
-                    text = await resp.text()
-                    print(f"API Error {resp.status}: {text}")
-                    return None
-        except Exception as e:
-            print(f"Follower check failed: {e}")
-            return None
+            print(f"Follower lookup self-test failed: {e}")
 
     async def event_command_error(self, ctx, error):
         # Silently ignore "command not found" errors
